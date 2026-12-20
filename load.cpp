@@ -1,0 +1,363 @@
+#include <iostream>
+#include <fstream>
+#include <vector>
+#include <cmath>
+#include <cstdio>
+
+struct Config {
+    int dim;
+    int hidden_dim;
+    int n_layers;
+    int n_heads;
+    int n_kv_heads;
+    int vocab_size;
+    int seq_len;
+};
+
+struct Weights {
+    float* token_embedding;
+    float* rms_att;
+    float* wq;
+    float* wk;
+    float* wv;
+    float* wo;
+    float* rms_ffn;
+    float* w1;
+    float* w2;
+    float* w3;
+    float* rms_final;
+    float* freq_cos;
+    float* freq_sin;
+};
+
+struct RunState {
+    std::vector<float> x;            // the residual stream, dim
+    std::vector<float> xb;           // scratch, dim
+    std::vector<float> xb2;          // scratch, dim
+    std::vector<float> hb;           // feed-forward scratch, hidden_dim
+    std::vector<float> hb2;          // feed-forward scratch, hidden_dim
+    std::vector<float> q;            // query, dim
+    std::vector<float> att;          // attention scores, n_heads * seq_len
+    std::vector<float> logits;       // output scores, vocab_size
+    std::vector<float> key_cache;    // n_layers * seq_len * kv_dim
+    std::vector<float> value_cache;  // n_layers * seq_len * kv_dim
+};
+
+struct Tokenizer {
+    std::vector<std::string> vocab;
+    std::vector<float> scores;
+    int max_token_length = 0;
+};
+
+float* mapWeights(Weights& w, const Config& cfg, float* data) {
+    int head_size = cfg.dim / cfg.n_heads;
+    long L = cfg.n_layers;
+    float* p = data;
+
+    w.token_embedding = p;  p += (long)cfg.vocab_size * cfg.dim;
+    w.rms_att         = p;  p += L * cfg.dim;
+    w.wq              = p;  p += L * cfg.dim * (cfg.n_heads    * head_size);
+    w.wk              = p;  p += L * cfg.dim * (cfg.n_kv_heads * head_size);
+    w.wv              = p;  p += L * cfg.dim * (cfg.n_kv_heads * head_size);
+    w.wo              = p;  p += L * cfg.dim * (cfg.n_heads    * head_size);
+    w.rms_ffn         = p;  p += L * cfg.dim;
+    w.w1              = p;  p += L * cfg.dim * cfg.hidden_dim;
+    w.w2              = p;  p += L * cfg.hidden_dim * cfg.dim;
+    w.w3              = p;  p += L * cfg.dim * cfg.hidden_dim;
+    w.rms_final       = p;  p += cfg.dim;
+    w.freq_cos        = p;  p += (long)cfg.seq_len * head_size / 2;
+    w.freq_sin        = p;  p += (long)cfg.seq_len * head_size / 2;
+
+    return p;
+}
+
+void initRunState(RunState& s, const Config& cfg) {
+    int head_size = cfg.dim / cfg.n_heads;
+    int kv_dim    = cfg.n_kv_heads * head_size;
+
+    s.x.assign(cfg.dim, 0.0f);
+    s.xb.assign(cfg.dim, 0.0f);
+    s.xb2.assign(cfg.dim, 0.0f);
+    s.hb.assign(cfg.hidden_dim, 0.0f);
+    s.hb2.assign(cfg.hidden_dim, 0.0f);
+    s.q.assign(cfg.dim, 0.0f);
+    s.att.assign((long)cfg.n_heads * cfg.seq_len, 0.0f);
+    s.logits.assign(cfg.vocab_size, 0.0f);
+
+    long cacheSize = (long)cfg.n_layers * cfg.seq_len * kv_dim;
+    s.key_cache.assign(cacheSize, 0.0f);
+    s.value_cache.assign(cacheSize, 0.0f);
+}
+
+bool loadTokenizer(Tokenizer& t, const Config& cfg, const char* path) {
+    std::ifstream file(path, std::ios::binary);
+    if (!file) {
+        std::cout << "could not open tokenizer\n";
+        return false;
+    }
+
+    file.read(reinterpret_cast<char*>(&t.max_token_length), sizeof(int));
+
+    t.vocab.resize(cfg.vocab_size);
+    t.scores.resize(cfg.vocab_size);
+
+    for (int i = 0; i < cfg.vocab_size; i++) {
+        file.read(reinterpret_cast<char*>(&t.scores[i]), sizeof(float));
+
+        int len = 0;
+        file.read(reinterpret_cast<char*>(&len), sizeof(int));
+
+        t.vocab[i].resize(len);
+        file.read(t.vocab[i].data(), len);
+    }
+
+    return true;
+}
+
+void rmsnorm(float* out, const float* x, const float* weight, int n) {
+    float sumSquares = 0.0f;
+    for (int i = 0; i < n; i++) {
+        sumSquares += x[i] * x[i];
+    }
+
+    float meanSquare = sumSquares / n;
+    meanSquare += 1e-5f;
+
+    float scale = 1.0f / sqrtf(meanSquare);
+
+    for (int i = 0; i < n; i++) {
+        out[i] = weight[i] * scale * x[i];
+    }
+}
+
+void matmul(float* xout, const float* x, const float* w, int n, int d) {
+    for (int i = 0; i < d; i++) {
+        float val = 0.0f;
+        for (int j = 0; j < n; j++) {
+            val += w[i * n + j] * x[j];
+        }
+        xout[i] = val;
+    }
+}
+
+void softmax(float* x, int n) {
+    float maxVal = x[0];
+    for (int i = 1; i < n; i++) {
+        if (x[i] > maxVal) {
+            maxVal = x[i];
+        }
+    }
+
+    float sum = 0.0f;
+    for (int i = 0; i < n; i++) {
+        x[i] = expf(x[i] - maxVal);
+        sum += x[i];
+    }
+
+    float inv = 1.0f / sum;
+    for (int i = 0; i < n; i++) {
+        x[i] *= inv;
+    }
+}
+
+void rope(float* vec, const float* freq_cos, const float* freq_sin,
+          int pos, int heads, int head_size) {
+    const float* cosRow = freq_cos + (long)pos * (head_size / 2);
+    const float* sinRow = freq_sin + (long)pos * (head_size / 2);
+
+    for (int h = 0; h < heads; h++) {
+        float* v = vec + h * head_size;
+        for (int i = 0; i < head_size; i += 2) {
+            float c  = cosRow[i / 2];
+            float s  = sinRow[i / 2];
+            float v0 = v[i];
+            float v1 = v[i + 1];
+            v[i]     = v0 * c - v1 * s;
+            v[i + 1] = v0 * s + v1 * c;
+        }
+    }
+}
+
+void attention(RunState& s, const Config& cfg, int layer, int pos) {
+    int head_size = cfg.dim / cfg.n_heads;
+    int kv_dim    = cfg.n_kv_heads * head_size;
+    int kv_mul    = cfg.n_heads / cfg.n_kv_heads;
+    float invSqrt = 1.0f / sqrtf((float)head_size);
+
+    long loff = (long)layer * cfg.seq_len * kv_dim;
+    const float* keyCache = s.key_cache.data() + loff;
+    const float* valCache = s.value_cache.data() + loff;
+
+    for (int h = 0; h < cfg.n_heads; h++) {
+        const float* q = s.q.data()  + h * head_size;
+        float* att     = s.att.data() + (long)h * cfg.seq_len;
+        float* out     = s.xb.data()  + h * head_size;
+
+        for (int t = 0; t <= pos; t++) {
+            const float* k = keyCache + (long)t * kv_dim + (h / kv_mul) * head_size;
+            float score = 0.0f;
+            for (int i = 0; i < head_size; i++) {
+                score += q[i] * k[i];
+            }
+            att[t] = score * invSqrt;
+        }
+
+        softmax(att, pos + 1);
+
+        for (int i = 0; i < head_size; i++) {
+            out[i] = 0.0f;
+        }
+
+        for (int t = 0; t <= pos; t++) {
+            const float* v = valCache + (long)t * kv_dim + (h / kv_mul) * head_size;
+            float a = att[t];
+            for (int i = 0; i < head_size; i++) {
+                out[i] += a * v[i];
+            }
+        }
+    }
+}
+
+
+float* forward(RunState& s, const Weights& w, const Config& cfg, int token, int pos) {
+    int head_size = cfg.dim / cfg.n_heads;
+    int kv_dim    = cfg.n_kv_heads * head_size;
+
+    const float* row = w.token_embedding + (long)token * cfg.dim;
+    for (int i = 0; i < cfg.dim; i++) {
+        s.x[i] = row[i];
+    }
+
+    for (int l = 0; l < cfg.n_layers; l++) {
+
+        rmsnorm(s.xb.data(), s.x.data(), w.rms_att + (long)l * cfg.dim, cfg.dim);
+
+        long loff = (long)l * cfg.seq_len * kv_dim;
+        float* kRow = s.key_cache.data()   + loff + (long)pos * kv_dim;
+        float* vRow = s.value_cache.data() + loff + (long)pos * kv_dim;
+
+        matmul(s.q.data(), s.xb.data(), w.wq + (long)l * cfg.dim * cfg.dim,  cfg.dim, cfg.dim);
+        matmul(kRow,       s.xb.data(), w.wk + (long)l * cfg.dim * kv_dim,   cfg.dim, kv_dim);
+        matmul(vRow,       s.xb.data(), w.wv + (long)l * cfg.dim * kv_dim,   cfg.dim, kv_dim);
+
+        rope(s.q.data(), w.freq_cos, w.freq_sin, pos, cfg.n_heads,    head_size);
+        rope(kRow,       w.freq_cos, w.freq_sin, pos, cfg.n_kv_heads, head_size);
+
+        attention(s, cfg, l, pos);
+
+        matmul(s.xb2.data(), s.xb.data(), w.wo + (long)l * cfg.dim * cfg.dim, cfg.dim, cfg.dim);
+        for (int i = 0; i < cfg.dim; i++) {
+            s.x[i] += s.xb2[i];
+        }
+
+        rmsnorm(s.xb.data(), s.x.data(), w.rms_ffn + (long)l * cfg.dim, cfg.dim);
+
+        matmul(s.hb.data(),  s.xb.data(), w.w1 + (long)l * cfg.dim * cfg.hidden_dim, cfg.dim, cfg.hidden_dim);
+        matmul(s.hb2.data(), s.xb.data(), w.w3 + (long)l * cfg.dim * cfg.hidden_dim, cfg.dim, cfg.hidden_dim);
+
+        for (int i = 0; i < cfg.hidden_dim; i++) {
+            float val = s.hb[i];
+            val *= 1.0f / (1.0f + expf(-val));
+            val *= s.hb2[i];
+            s.hb[i] = val;
+        }
+
+        matmul(s.xb.data(), s.hb.data(), w.w2 + (long)l * cfg.hidden_dim * cfg.dim, cfg.hidden_dim, cfg.dim);
+        for (int i = 0; i < cfg.dim; i++) {
+            s.x[i] += s.xb[i];
+        }
+    }
+
+    rmsnorm(s.x.data(), s.x.data(), w.rms_final, cfg.dim);
+    matmul(s.logits.data(), s.x.data(), w.token_embedding, cfg.dim, cfg.vocab_size);
+
+    return s.logits.data();
+}
+
+void printToken(const Tokenizer& t, int token, int prevToken) {
+    const char* p = t.vocab[token].c_str();
+
+    // after <s>, sentencepiece strips one leading space
+    if (prevToken == 1 && p[0] == ' ') {
+        p++;
+    }
+
+    unsigned int byteVal;
+    if (sscanf(p, "<0x%02X>", &byteVal) == 1) {
+        std::cout << static_cast<char>(byteVal);
+    } else {
+        std::cout << p;
+    }
+    std::cout << std::flush;
+}
+
+int main() {
+    std::ifstream file("stories15M.bin", std::ios::binary);
+    if (!file) {
+        std::cout << "could not open file\n";
+        return 1;
+    }
+
+    Config cfg;
+    file.read(reinterpret_cast<char*>(&cfg), sizeof(Config));
+
+    std::cout << "dim:        " << cfg.dim        << "\n";
+    std::cout << "hidden_dim: " << cfg.hidden_dim << "\n";
+    std::cout << "n_layers:   " << cfg.n_layers   << "\n";
+    std::cout << "n_heads:    " << cfg.n_heads    << "\n";
+    std::cout << "n_kv_heads: " << cfg.n_kv_heads << "\n";
+    std::cout << "vocab_size: " << cfg.vocab_size << "\n";
+    std::cout << "seq_len:    " << cfg.seq_len    << "\n";
+
+    file.seekg(0, std::ios::end);
+    long fileSize = file.tellg();
+    long numFloats = (fileSize - sizeof(Config)) / sizeof(float);
+
+    std::vector<float> weights(numFloats);
+    file.seekg(sizeof(Config), std::ios::beg);
+    file.read(reinterpret_cast<char*>(weights.data()), numFloats * sizeof(float));
+
+    Weights w;
+    float* end = mapWeights(w, cfg, weights.data());
+
+    std::cout << "\nfloats used:    " << (end - weights.data()) << "\n";
+    std::cout << "floats in file: " << numFloats << "\n";
+
+    RunState s;
+    initRunState(s, cfg);
+
+    Tokenizer tok;
+    if (!loadTokenizer(tok, cfg, "tokenizer.bin")) {
+        return 1;
+    }
+
+    int token = 1;
+    int pos   = 0;
+    int steps = 256;
+
+    std::cout << "\n--- generating ---\n";
+
+    while (pos < steps) {
+        float* logits = forward(s, w, cfg, token, pos);
+
+        int next = 0;
+        for (int i = 1; i < cfg.vocab_size; i++) {
+            if (logits[i] > logits[next]) {
+                next = i;
+            }
+        }
+
+        if (next == 1 || next == 2) {
+            break;
+        }
+
+        printToken(tok, next, token);
+
+        token = next;
+        pos++;
+    }
+
+    std::cout << "\n";
+
+    return 0;
+}

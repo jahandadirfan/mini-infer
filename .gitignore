@@ -1,0 +1,8 @@
+# compiled binary
+load
+
+# model weights + tokenizer (download separately, see README)
+*.bin
+
+# macOS
+.DS_Store
