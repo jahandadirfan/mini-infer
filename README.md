@@ -1,14 +1,15 @@
 # mini-infer
 
 A transformer inference engine written from scratch in C++. No PyTorch, no
-ONNX, no BLAS, no safety net. Just `<fstream>`, `<vector>`, `<cmath>` and
-arithmetic.
+ONNX, no BLAS, no safety net. Just the standard library, ARM's SIMD
+instructions and arithmetic.
 
 It loads a 15M-parameter Llama-architecture model out of a raw binary file,
 points thirteen pointers at the right places in a 60 MB float array, and runs a
 full autoregressive generation loop until a story comes out.
 
-It is not fast. It is, however, entirely mine.
+It started at 19 tokens per second. It now does 520, and it still tells exactly
+the same story.
 
 ```
 Once upon a time, there was a little girl named Lily. She loved to play outside
@@ -31,9 +32,13 @@ model was trained exclusively on children's stories and it shows.
 curl -L -o stories15M.bin https://huggingface.co/karpathy/tinyllamas/resolve/main/stories15M.bin
 curl -L -o tokenizer.bin https://raw.githubusercontent.com/karpathy/llama2.c/master/tokenizer.bin
 
-clang++ -std=c++17 -Wall load.cpp -o load
+clang++ -std=c++17 -Wall -O2 load.cpp -o load
 ./load
 ```
+
+You need an ARM chip, such as any Apple Silicon Mac, because `matmul` uses NEON
+instructions. Do not forget `-O2`. Leaving it out is very educational and very
+slow.
 
 The `.bin` files are gitignored. 60 MB of float32 is model data, not source
 code, and committing it would be a crime against everyone who clones this.
@@ -62,7 +67,7 @@ metadata. There is a header and then there is vibes.
 | `initRunState` | allocates scratch buffers and the KV cache |
 | `loadTokenizer` | reads 32,000 variable-length vocabulary entries, one at a time, because it has no choice |
 | `rmsnorm` | root-mean-square normalisation |
-| `matmul` | dense matrix-vector product, row-major, embarrassingly naive |
+| `matmul` | dense matrix-vector product, row-major, 16 floats at a time with NEON |
 | `softmax` | numerically stable softmax |
 | `rope` | rotary position embedding |
 | `attention` | per-head scores, softmax, weighted sum over the KV cache |
@@ -136,8 +141,8 @@ Standard normalisation subtracts the mean, then divides by the standard
 deviation. RMSNorm skips the mean entirely and divides by the root mean square.
 
 One pass instead of two. It turns out the centring was mostly ceremonial. This
-runs twice per layer per token, so a small simplification repeated 2,400 times
-per story is a real saving for no measurable quality cost.
+runs 13 times per token (twice per layer, plus once at the end), so a small
+simplification gets repeated thousands of times per story.
 
 ## RoPE: relative position falling out of absolute rotation
 
@@ -168,19 +173,65 @@ delightful property for a storytelling program to have.
 The cache turns this into: compute one token's K and V, write them into slot
 `pos`, read slots `0..pos` straight out of memory. Cost per token becomes
 roughly flat. For this model it is
-`n_layers × seq_len × kv_dim = 884,736` floats, and sizing it correctly is the
-most consequential memory decision in the whole engine.
+`2 × n_layers × seq_len × kv_dim = 884,736` floats. The 2 is there because keys
+and values each need their own cache.
 
-## Inference is memory-bound, not compute-bound
+## Making it 27 times faster
 
-Generating a single token touches every weight in the model exactly once and
-does almost no arithmetic with each one. The CPU spends its life waiting for
-RAM, not calculating.
+The same program, the same model, the same 221 tokens, on an Apple Silicon
+MacBook Pro. One run each.
 
-This quietly reframes the entire optimisation problem. The goal is not fewer
-operations. It is fewer and better-shaped memory accesses — which is why cache
-blocking, data layout and quantization matter far more here than any clever
-mathematics.
+| version | tokens/sec | vs. start |
+|---|---|---|
+| no compiler optimisation | 18.8 | 1× |
+| `-O2` | 110.8 | 5.9× |
+| four separate running totals | 224.4 | 11.9× |
+| four NEON registers | 520.5 | 27.6× |
+
+The story came out word for word identical every time, which matters. A fast
+wrong answer is just a wrong answer with better posture.
+
+**Step 1: ask the compiler to try.** By default, clang translates code almost
+literally, fetching every variable from memory and putting it back again after
+each use. `-O2` tells it to stop doing that. One flag, 5.9×.
+
+**Step 2: find the slow part.** I timed the engine in pieces before touching
+anything. More than half the time was one single `matmul`: the last one, which
+scores all 32,000 words in the vocabulary. That surprised me until I counted.
+The embedding table it multiplies by is 61% of the whole model.
+
+**Step 3: stop queueing.** `matmul` multiplies pairs of numbers and adds them to
+a running total. With one total, every addition has to wait for the previous one
+to finish, like a shop with a single till. The CPU can work on several additions
+at once, but only if they do not depend on each other. So I opened four tills:
+four separate totals, combined at the end. Another 2×.
+
+**Step 4: let each till serve four people.** A NEON register holds four floats,
+and one instruction multiplies and adds all four. When I read the assembly, the
+compiler had already packed my four totals into a single register, which was
+clever, and also meant there was one queue again. Writing the NEON code by hand
+with four registers fixed that: 16 floats per loop, in four independent queues.
+Another 2.3×.
+
+The compiler does not do steps 3 and 4 fully by itself because floating-point
+addition gives slightly different answers in a different order, and it is not
+allowed to change my answers without permission. I gave myself permission, then
+checked the story.
+
+## I was wrong about the bottleneck
+
+Everyone says inference is memory-bound: the CPU waits for weights to arrive
+from RAM. An earlier version of this README said so too, with great confidence
+and no measurements.
+
+Then I measured. The early versions were nowhere near the limits of memory. They
+were slow because of how the instructions were arranged, which is why
+rearranging them made the engine so much faster without reading a single byte
+less.
+
+Memory does matter more as the code improves. The final `matmul` now reads
+weights at about 40 GB/s, so RAM may well be the next wall. This time I will
+measure before I announce it.
 
 ## Things C++ made me understand by hurting me
 
@@ -190,8 +241,8 @@ buffers go on the heap via `std::vector` or `new`. This was the first error of
 my life that taught me something about memory rather than about syntax.
 
 **Integer overflow in index arithmetic.** `n_layers × seq_len × kv_dim` is
-perfectly harmless at this scale and overflows a 32-bit `int` on any
-production-sized model. The cast must go on the *first* operand —
+perfectly harmless at this scale and overflows a 32-bit `int` on a big model
+with a long context. The cast must go on the *first* operand —
 `(long)a * b * c`, never `(long)(a * b * c)` — because widening a number after
 it has already wrapped around just gives you a wider wrong answer.
 
@@ -220,16 +271,19 @@ So every stage got checked against something verifiable before I moved on:
 - **`rmsnorm`** → hand-computed output on a four-element input
 - **`matmul`** → a 2×3 example worked out on paper
 - **`softmax`** → output must sum to 1
-- **`rope`** → position 0 must leave the vector untouched
+- **RoPE tables** → row 0 must be all 1s for cosine and all 0s for sine
 - **forward pass** → a finite, sane logit instead of NaN
-- **the whole engine** → token 9038 decoding to `" Once"`
+- **the first token** → token 9038 decoding to `" Once"`
+- **the whole engine** → a story that stays coherent to the end
 
-That last one is my favourite. The model has read nothing but children's
+The first token is my favourite. The model has read nothing but children's
 stories, so it believes with total conviction that all text in the universe
-begins with "Once". Getting that specific token out of 32,000 options meant
-every single stage was correct — all six layers, attention, RoPE, the KV cache,
-SwiGLU, the tied output weights, and the tokenizer. One wrong index anywhere and
-I would have gotten word salad.
+begins with "Once". Getting that out of 32,000 options was the first sign of
+life.
+
+It was not proof, though. At position 0, RoPE rotates by nothing and the KV
+cache has no history to get wrong, so neither had really been tested. The
+coherent story is what tested them.
 
 I got "Once". Then I got the whole story.
 
@@ -243,8 +297,9 @@ I got "Once". Then I got the whole story.
 - **No prompt encoding.** Generation starts from the begin-sequence token.
   There is no BPE encoder yet, so you cannot tell it what to write about. You
   can only ask politely and accept what arrives.
-- **fp32, single-threaded, scalar.** No SIMD, no threads, no quantization.
-  Performance work has not started, which is the next and most interesting part.
+- **Single-threaded and fp32.** One core does all the work while the others
+  watch. No quantization yet either.
+- **ARM only.** The NEON code does not compile on Intel or AMD chips.
 - **One sequence at a time.** No batching.
 
 ## Roadmap
@@ -255,10 +310,10 @@ I got "Once". Then I got the whole story.
 - [x] Multi-head attention with KV cache
 - [x] SwiGLU feed-forward network
 - [x] Greedy generation loop
-- [ ] Throughput measurement (tokens/sec) and profiling
+- [x] Throughput measurement (tokens/sec) and profiling
 - [ ] Temperature and top-p sampling
 - [ ] BPE encoder, so it takes requests
-- [ ] Cache blocking and SIMD in `matmul`
+- [x] NEON SIMD in `matmul`
 - [ ] Multithreading
 - [ ] int8 quantization
 - [ ] Continuous batching
