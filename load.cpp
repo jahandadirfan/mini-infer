@@ -3,6 +3,18 @@
 #include <vector>
 #include <cmath>
 #include <cstdio>
+#include <chrono>
+#include <arm_neon.h>
+
+using Clock = std::chrono::high_resolution_clock;
+
+static double secondsSince(Clock::time_point t) {
+    return std::chrono::duration<double>(Clock::now() - t).count();
+}
+
+double t_layers = 0.0;
+double t_final  = 0.0;
+
 
 struct Config {
     int dim;
@@ -132,9 +144,26 @@ void rmsnorm(float* out, const float* x, const float* weight, int n) {
 
 void matmul(float* xout, const float* x, const float* w, int n, int d) {
     for (int i = 0; i < d; i++) {
-        float val = 0.0f;
-        for (int j = 0; j < n; j++) {
-            val += w[i * n + j] * x[j];
+        const float* row = w + (long)i * n;
+
+        float32x4_t a0 = vdupq_n_f32(0.0f);
+        float32x4_t a1 = vdupq_n_f32(0.0f);
+        float32x4_t a2 = vdupq_n_f32(0.0f);
+        float32x4_t a3 = vdupq_n_f32(0.0f);
+
+        int j = 0;
+        for (; j + 15 < n; j += 16) {
+            a0 = vfmaq_f32(a0, vld1q_f32(row + j),      vld1q_f32(x + j));
+            a1 = vfmaq_f32(a1, vld1q_f32(row + j + 4),  vld1q_f32(x + j + 4));
+            a2 = vfmaq_f32(a2, vld1q_f32(row + j + 8),  vld1q_f32(x + j + 8));
+            a3 = vfmaq_f32(a3, vld1q_f32(row + j + 12), vld1q_f32(x + j + 12));
+        }
+
+        float32x4_t sum = vaddq_f32(vaddq_f32(a0, a1), vaddq_f32(a2, a3));
+        float val = vaddvq_f32(sum);
+
+        for (; j < n; j++) {
+            val += row[j] * x[j];
         }
         xout[i] = val;
     }
@@ -228,6 +257,7 @@ float* forward(RunState& s, const Weights& w, const Config& cfg, int token, int 
         s.x[i] = row[i];
     }
 
+    auto tL = Clock::now();
     for (int l = 0; l < cfg.n_layers; l++) {
 
         rmsnorm(s.xb.data(), s.x.data(), w.rms_att + (long)l * cfg.dim, cfg.dim);
@@ -267,9 +297,13 @@ float* forward(RunState& s, const Weights& w, const Config& cfg, int token, int 
             s.x[i] += s.xb[i];
         }
     }
+    t_layers += secondsSince(tL);
 
     rmsnorm(s.x.data(), s.x.data(), w.rms_final, cfg.dim);
+
+    auto tF = Clock::now();
     matmul(s.logits.data(), s.x.data(), w.token_embedding, cfg.dim, cfg.vocab_size);
+    t_final += secondsSince(tF);
 
     return s.logits.data();
 }
@@ -318,10 +352,7 @@ int main() {
     file.read(reinterpret_cast<char*>(weights.data()), numFloats * sizeof(float));
 
     Weights w;
-    float* end = mapWeights(w, cfg, weights.data());
-
-    std::cout << "\nfloats used:    " << (end - weights.data()) << "\n";
-    std::cout << "floats in file: " << numFloats << "\n";
+    mapWeights(w, cfg, weights.data());
 
     RunState s;
     initRunState(s, cfg);
@@ -336,6 +367,9 @@ int main() {
     int steps = 256;
 
     std::cout << "\n--- generating ---\n";
+
+    auto start = Clock::now();
+    int generated = 0;
 
     while (pos < steps) {
         float* logits = forward(s, w, cfg, token, pos);
@@ -355,9 +389,22 @@ int main() {
 
         token = next;
         pos++;
+        generated++;
     }
 
-    std::cout << "\n";
+    auto finish = std::chrono::high_resolution_clock::now();
+    double seconds = std::chrono::duration<double>(finish - start).count();
+
+    std::cout << "\n\ntokens generated: " << generated << "\n";
+    std::cout << "seconds:          " << seconds << "\n";
+    std::cout << "tokens/sec:       " << generated / seconds << "\n";
+
+    std::cout << "\nlayers:   " << t_layers << "s  ("
+              << 100.0 * t_layers / seconds << "%)\n";
+    std::cout << "final:    " << t_final  << "s  ("
+              << 100.0 * t_final  / seconds << "%)\n";
+    std::cout << "other:    " << (seconds - t_layers - t_final) << "s  ("
+              << 100.0 * (seconds - t_layers - t_final) / seconds << "%)\n";
 
     return 0;
 }
