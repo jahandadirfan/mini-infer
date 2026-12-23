@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <chrono>
 #include <arm_neon.h>
+#include <thread>
 
 using Clock = std::chrono::high_resolution_clock;
 
@@ -14,6 +15,7 @@ static double secondsSince(Clock::time_point t) {
 
 double t_layers = 0.0;
 double t_final  = 0.0;
+int g_threads = 6;
 
 
 struct Config {
@@ -142,8 +144,8 @@ void rmsnorm(float* out, const float* x, const float* weight, int n) {
     }
 }
 
-void matmul(float* xout, const float* x, const float* w, int n, int d) {
-    for (int i = 0; i < d; i++) {
+void matmulRows(float* xout, const float* x, const float* w, int n, int rowStart, int rowEnd) {
+    for (int i = rowStart; i < rowEnd; i++) {
         const float* row = w + (long)i * n;
 
         float32x4_t a0 = vdupq_n_f32(0.0f);
@@ -166,6 +168,28 @@ void matmul(float* xout, const float* x, const float* w, int n, int d) {
             val += row[j] * x[j];
         }
         xout[i] = val;
+    }
+}
+
+
+void matmul(float* xout, const float* x, const float* w, int n, int d) {
+    matmulRows(xout, x, w, n, 0, d);
+}
+
+void matmulThreaded(float* xout, const float* x, const float* w, int n, int d, int nThreads) {
+    std::vector<std::thread> workers;
+    int chunk = d / nThreads;
+
+    for (int t = 1; t < nThreads; t++) {
+        int start = t * chunk;
+        int stop  = (t == nThreads - 1) ? d : start + chunk;
+        workers.emplace_back(matmulRows, xout, x, w, n, start, stop);
+    }
+
+    matmulRows(xout, x, w, n, 0, chunk);
+
+    for (auto& th : workers) {
+        th.join();
     }
 }
 
@@ -302,7 +326,9 @@ float* forward(RunState& s, const Weights& w, const Config& cfg, int token, int 
     rmsnorm(s.x.data(), s.x.data(), w.rms_final, cfg.dim);
 
     auto tF = Clock::now();
-    matmul(s.logits.data(), s.x.data(), w.token_embedding, cfg.dim, cfg.vocab_size);
+    
+    matmulThreaded(s.logits.data(), s.x.data(), w.token_embedding, cfg.dim, cfg.vocab_size, g_threads);
+
     t_final += secondsSince(tF);
 
     return s.logits.data();
@@ -325,7 +351,10 @@ void printToken(const Tokenizer& t, int token, int prevToken) {
     std::cout << std::flush;
 }
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc > 1) {
+        g_threads = std::stoi(argv[1]);
+    }
     std::ifstream file("stories15M.bin", std::ios::binary);
     if (!file) {
         std::cout << "could not open file\n";
