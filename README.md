@@ -8,8 +8,9 @@ It loads a 15M-parameter Llama-architecture model out of a raw binary file,
 points thirteen pointers at the right places in a 60 MB float array, and runs a
 full autoregressive generation loop until a story comes out.
 
-It started at 19 tokens per second. It now does 520, and it still tells exactly
-the same story.
+It started at 19 tokens per second. It now does about 876 while drawing the
+story on screen, or about 1,100 when nobody is watching, and it still tells
+exactly the same story.
 
 ```
 Once upon a time, there was a little girl named Lily. She loved to play outside
@@ -40,6 +41,9 @@ You need an ARM chip, such as any Apple Silicon Mac, because `matmul` uses NEON
 instructions. Do not forget `-O2`. Leaving it out is very educational and very
 slow.
 
+It uses 4 threads by default. To try another number, put it at the end:
+`./load 6`.
+
 The `.bin` files are gitignored. 60 MB of float32 is model data, not source
 code, and committing it would be a crime against everyone who clones this.
 
@@ -67,7 +71,9 @@ metadata. There is a header and then there is vibes.
 | `initRunState` | allocates scratch buffers and the KV cache |
 | `loadTokenizer` | reads 32,000 variable-length vocabulary entries, one at a time, because it has no choice |
 | `rmsnorm` | root-mean-square normalisation |
-| `matmul` | dense matrix-vector product, row-major, 16 floats at a time with NEON |
+| `matmulRows` | matrix-vector product for a range of rows, 16 floats at a time with NEON |
+| `ThreadPool` | starts the worker threads once and hands them rows to do |
+| `matmul` | sends a matmul to the pool, or runs it on one core if it is below a size cutoff |
 | `softmax` | numerically stable softmax |
 | `rope` | rotary position embedding |
 | `attention` | per-head scores, softmax, weighted sum over the KV cache |
@@ -176,10 +182,12 @@ roughly flat. For this model it is
 `2 × n_layers × seq_len × kv_dim = 884,736` floats. The 2 is there because keys
 and values each need their own cache.
 
-## Making it 27 times faster
+## Making it 46 times faster
 
-The same program, the same model, the same 221 tokens, on an Apple Silicon
-MacBook Pro. One run each.
+The same model and the same 221 tokens, on a MacBook Pro with an M1 Pro (6 fast
+cores, 2 efficiency cores), with the story printing to the terminal. Each row is
+a single run except the last, which is the middle of five. Runs vary, so treat
+small differences with suspicion.
 
 | version | tokens/sec | vs. start |
 |---|---|---|
@@ -187,6 +195,9 @@ MacBook Pro. One run each.
 | `-O2` | 110.8 | 5.9× |
 | four separate running totals | 224.4 | 11.9× |
 | four NEON registers | 520.5 | 27.6× |
+| 6 new threads per token, last `matmul` only | 736 | 39× |
+| 6 threads in a pool, last `matmul` only | 819 | 43× |
+| 4 threads in a pool, every `matmul` | 876 | 46× |
 
 The story came out word for word identical every time, which matters. A fast
 wrong answer is just a wrong answer with better posture.
@@ -213,6 +224,16 @@ clever, and also meant there was one queue again. Writing the NEON code by hand
 with four registers fixed that: 16 floats per loop, in four independent queues.
 Another 2.3×.
 
+**Step 5: get more people.** Each row of a `matmul` is its own sum, so different
+cores can do different rows without talking to each other. My first version hired
+new threads for every token, worked them for about half a millisecond, and fired
+them. This is a bad way to run a shop and, it turns out, a CPU.
+
+**Step 6: stop firing them.** A thread pool starts the workers once and keeps
+them. Between jobs they check a counter over and over, which wastes power but
+means they react almost instantly. That made it worth sharing out even the small
+`matmul`s inside the layers.
+
 The compiler does not do steps 3 and 4 fully by itself because floating-point
 addition gives slightly different answers in a different order, and it is not
 allowed to change my answers without permission. I gave myself permission, then
@@ -229,9 +250,30 @@ were slow because of how the instructions were arranged, which is why
 rearranging them made the engine so much faster without reading a single byte
 less.
 
-Memory does matter more as the code improves. The final `matmul` now reads
-weights at about 40 GB/s, so RAM may well be the next wall. This time I will
-measure before I announce it.
+Memory does matter more as the code improves, so this time I measured first. I
+let the threads run the final `matmul` over and over without stopping. One thread
+read weights at 52 GB/s, four managed 117, and six managed 129. The last two
+threads barely helped, which looks a lot like RAM running out.
+
+## More threads is not the same as more speed
+
+My laptop has 6 fast cores, so I used 6 threads. Then I tested it properly, five
+runs each. These are the middle results in tokens/sec, with the slowest in
+brackets:
+
+| threads | story hidden | story on screen |
+|---|---|---|
+| 4 | 1,101 (1,021) | 876 (875) |
+| 5 | 1,064 (1,060) | 891 (711) |
+| 6 | 1,126 (911) | 788 (617) |
+
+With 6 threads, printing the story made the engine about 30% slower. Every
+`matmul` has to wait for its slowest thread. My best explanation is that the
+terminal needs a core too, and when all the fast ones are taken, somebody gets
+interrupted and everybody waits.
+
+Four threads is about as fast when hidden, faster than six on screen, and much
+steadier. So the default is 4, and the other two fast cores are free to watch.
 
 ## Things C++ made me understand by hurting me
 
@@ -297,8 +339,10 @@ I got "Once". Then I got the whole story.
 - **No prompt encoding.** Generation starts from the begin-sequence token.
   There is no BPE encoder yet, so you cannot tell it what to write about. You
   can only ask politely and accept what arrives.
-- **Single-threaded and fp32.** One core does all the work while the others
-  watch. No quantization yet either.
+- **fp32 only.** No quantization yet, so every weight takes four bytes and
+  memory is starting to feel it.
+- **Impatient threads.** Idle workers spin instead of sleeping. That is fine for
+  a short story and rude for a server.
 - **ARM only.** The NEON code does not compile on Intel or AMD chips.
 - **One sequence at a time.** No batching.
 
@@ -314,7 +358,7 @@ I got "Once". Then I got the whole story.
 - [ ] Temperature and top-p sampling
 - [ ] BPE encoder, so it takes requests
 - [x] NEON SIMD in `matmul`
-- [ ] Multithreading
+- [x] Multithreading with a thread pool
 - [ ] int8 quantization
 - [ ] Continuous batching
 
