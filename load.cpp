@@ -6,6 +6,7 @@
 #include <chrono>
 #include <arm_neon.h>
 #include <thread>
+#include <atomic>
 
 using Clock = std::chrono::high_resolution_clock;
 
@@ -176,22 +177,63 @@ void matmul(float* xout, const float* x, const float* w, int n, int d) {
     matmulRows(xout, x, w, n, 0, d);
 }
 
-void matmulThreaded(float* xout, const float* x, const float* w, int n, int d, int nThreads) {
+struct ThreadPool {
     std::vector<std::thread> workers;
-    int chunk = d / nThreads;
+    std::atomic<int>  round{0};      // goes up by 1 for each new job
+    std::atomic<int>  busy{0};       // workers still working
+    std::atomic<bool> quit{false};   // true when the program is ending
 
-    for (int t = 1; t < nThreads; t++) {
+    // the current job
+    float* xout = nullptr;
+    const float* x = nullptr;
+    const float* w = nullptr;
+    int n = 0;
+    int d = 0;
+    int nThreads = 1;
+
+    void doShare(int t) {
+        int chunk = d / nThreads;
         int start = t * chunk;
         int stop  = (t == nThreads - 1) ? d : start + chunk;
-        workers.emplace_back(matmulRows, xout, x, w, n, start, stop);
+        matmulRows(xout, x, w, n, start, stop);
     }
 
-    matmulRows(xout, x, w, n, 0, chunk);
-
-    for (auto& th : workers) {
-        th.join();
+    void workerLoop(int t) {
+        int seen = 0;
+        while (true) {
+            while (round == seen) {
+                if (quit) return;
+            }
+            seen++;
+            doShare(t);
+            busy--;
+        }
     }
-}
+
+    void start(int count) {
+        nThreads = count;
+        for (int t = 1; t < nThreads; t++) {
+            workers.emplace_back(&ThreadPool::workerLoop, this, t);
+        }
+    }
+
+    void run(float* xout_, const float* x_, const float* w_, int n_, int d_) {
+        xout = xout_;  x = x_;  w = w_;  n = n_;  d = d_;
+        busy = nThreads - 1;
+        round++;
+        doShare(0);
+        while (busy > 0) {}
+    }
+
+    ~ThreadPool() {
+        quit = true;
+        for (auto& th : workers) {
+            th.join();
+        }
+    }
+};
+
+ThreadPool g_pool;
 
 void softmax(float* x, int n) {
     float maxVal = x[0];
@@ -327,7 +369,7 @@ float* forward(RunState& s, const Weights& w, const Config& cfg, int token, int 
 
     auto tF = Clock::now();
     
-    matmulThreaded(s.logits.data(), s.x.data(), w.token_embedding, cfg.dim, cfg.vocab_size, g_threads);
+    g_pool.run(s.logits.data(), s.x.data(), w.token_embedding, cfg.dim, cfg.vocab_size);
 
     t_final += secondsSince(tF);
 
@@ -394,6 +436,8 @@ int main(int argc, char** argv) {
     int token = 1;
     int pos   = 0;
     int steps = 256;
+
+    g_pool.start(g_threads);
 
     std::cout << "\n--- generating ---\n";
 
