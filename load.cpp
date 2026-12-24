@@ -16,7 +16,7 @@ static double secondsSince(Clock::time_point t) {
 
 double t_layers = 0.0;
 double t_final  = 0.0;
-int g_threads = 6;
+int g_threads = 4;
 long g_minWork = 0;
 
 struct Config {
