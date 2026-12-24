@@ -17,7 +17,7 @@ static double secondsSince(Clock::time_point t) {
 double t_layers = 0.0;
 double t_final  = 0.0;
 int g_threads = 6;
-
+long g_minWork = 0;
 
 struct Config {
     int dim;
@@ -172,11 +172,6 @@ void matmulRows(float* xout, const float* x, const float* w, int n, int rowStart
     }
 }
 
-
-void matmul(float* xout, const float* x, const float* w, int n, int d) {
-    matmulRows(xout, x, w, n, 0, d);
-}
-
 struct ThreadPool {
     std::vector<std::thread> workers;
     std::atomic<int>  round{0};      // goes up by 1 for each new job
@@ -234,6 +229,14 @@ struct ThreadPool {
 };
 
 ThreadPool g_pool;
+
+void matmul(float* xout, const float* x, const float* w, int n, int d) {
+    if ((long)n * d < g_minWork) {
+        matmulRows(xout, x, w, n, 0, d);
+    } else {
+        g_pool.run(xout, x, w, n, d);
+    }
+}
 
 void softmax(float* x, int n) {
     float maxVal = x[0];
@@ -396,6 +399,9 @@ void printToken(const Tokenizer& t, int token, int prevToken) {
 int main(int argc, char** argv) {
     if (argc > 1) {
         g_threads = std::stoi(argv[1]);
+    }
+    if (argc > 2) {
+        g_minWork = std::stol(argv[2]);
     }
     std::ifstream file("stories15M.bin", std::ios::binary);
     if (!file) {
