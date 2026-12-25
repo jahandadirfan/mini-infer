@@ -297,13 +297,31 @@ void matmulQ(float* xout, const float* x, const QMatrix& m) {
     std::vector<int8_t> qx(m.n);
     float sx = quantizeRow(x, qx.data(), m.n);
 
-    g_pool.run(m.d, [&](int start, int stop) {
-        matmulRowsQ(xout, qx.data(), sx, m, start, stop);
-    });
+    if ((long)m.n * m.d < g_minWork) {
+        matmulRowsQ(xout, qx.data(), sx, m, 0, m.d);
+    } else {
+        g_pool.run(m.d, [&](int start, int stop) {
+            matmulRowsQ(xout, qx.data(), sx, m, start, stop);
+        });
+    }
 }
 
 bool g_int8 = false;
 QMatrix g_qEmb;
+
+struct QLayer {
+    QMatrix wq, wk, wv, wo, w1, w2, w3;
+};
+
+std::vector<QLayer> g_qLayers;
+
+void mul(float* xout, const float* x, const float* w, const QMatrix& m, int n, int d) {
+    if (g_int8) {
+        matmulQ(xout, x, m);
+    } else {
+        matmul(xout, x, w, n, d);
+    }
+}
 
 void softmax(float* x, int n) {
     float maxVal = x[0];
@@ -395,6 +413,7 @@ float* forward(RunState& s, const Weights& w, const Config& cfg, int token, int 
 
     auto tL = Clock::now();
     for (int l = 0; l < cfg.n_layers; l++) {
+        const QLayer& ql = g_qLayers[l];                                    // part 3
 
         rmsnorm(s.xb.data(), s.x.data(), w.rms_att + (long)l * cfg.dim, cfg.dim);
 
@@ -402,24 +421,27 @@ float* forward(RunState& s, const Weights& w, const Config& cfg, int token, int 
         float* kRow = s.key_cache.data()   + loff + (long)pos * kv_dim;
         float* vRow = s.value_cache.data() + loff + (long)pos * kv_dim;
 
-        matmul(s.q.data(), s.xb.data(), w.wq + (long)l * cfg.dim * cfg.dim,  cfg.dim, cfg.dim);
-        matmul(kRow,       s.xb.data(), w.wk + (long)l * cfg.dim * kv_dim,   cfg.dim, kv_dim);
-        matmul(vRow,       s.xb.data(), w.wv + (long)l * cfg.dim * kv_dim,   cfg.dim, kv_dim);
+        // query, key, value
+        mul(s.q.data(), s.xb.data(), w.wq + (long)l * cfg.dim * cfg.dim, ql.wq, cfg.dim, cfg.dim);
+        mul(kRow,       s.xb.data(), w.wk + (long)l * cfg.dim * kv_dim,  ql.wk, cfg.dim, kv_dim);
+        mul(vRow,       s.xb.data(), w.wv + (long)l * cfg.dim * kv_dim,  ql.wv, cfg.dim, kv_dim);
 
         rope(s.q.data(), w.freq_cos, w.freq_sin, pos, cfg.n_heads,    head_size);
         rope(kRow,       w.freq_cos, w.freq_sin, pos, cfg.n_kv_heads, head_size);
 
         attention(s, cfg, l, pos);
 
-        matmul(s.xb2.data(), s.xb.data(), w.wo + (long)l * cfg.dim * cfg.dim, cfg.dim, cfg.dim);
+        // attention output
+        mul(s.xb2.data(), s.xb.data(), w.wo + (long)l * cfg.dim * cfg.dim, ql.wo, cfg.dim, cfg.dim);
         for (int i = 0; i < cfg.dim; i++) {
             s.x[i] += s.xb2[i];
         }
 
         rmsnorm(s.xb.data(), s.x.data(), w.rms_ffn + (long)l * cfg.dim, cfg.dim);
 
-        matmul(s.hb.data(),  s.xb.data(), w.w1 + (long)l * cfg.dim * cfg.hidden_dim, cfg.dim, cfg.hidden_dim);
-        matmul(s.hb2.data(), s.xb.data(), w.w3 + (long)l * cfg.dim * cfg.hidden_dim, cfg.dim, cfg.hidden_dim);
+        // feed-forward, going up to hidden_dim
+        mul(s.hb.data(),  s.xb.data(), w.w1 + (long)l * cfg.dim * cfg.hidden_dim, ql.w1, cfg.dim, cfg.hidden_dim);
+        mul(s.hb2.data(), s.xb.data(), w.w3 + (long)l * cfg.dim * cfg.hidden_dim, ql.w3, cfg.dim, cfg.hidden_dim);
 
         for (int i = 0; i < cfg.hidden_dim; i++) {
             float val = s.hb[i];
@@ -428,7 +450,8 @@ float* forward(RunState& s, const Weights& w, const Config& cfg, int token, int 
             s.hb[i] = val;
         }
 
-        matmul(s.xb.data(), s.hb.data(), w.w2 + (long)l * cfg.hidden_dim * cfg.dim, cfg.hidden_dim, cfg.dim);
+        // feed-forward, coming back down to dim
+        mul(s.xb.data(), s.hb.data(), w.w2 + (long)l * cfg.hidden_dim * cfg.dim, ql.w2, cfg.hidden_dim, cfg.dim);
         for (int i = 0; i < cfg.dim; i++) {
             s.x[i] += s.xb[i];
         }
@@ -438,13 +461,11 @@ float* forward(RunState& s, const Weights& w, const Config& cfg, int token, int 
     rmsnorm(s.x.data(), s.x.data(), w.rms_final, cfg.dim);
 
     auto tF = Clock::now();
-    
     if (g_int8) {
         matmulQ(s.logits.data(), s.x.data(), g_qEmb);
     } else {
         matmul(s.logits.data(), s.x.data(), w.token_embedding, cfg.dim, cfg.vocab_size);
     }
-
     t_final += secondsSince(tF);
 
     return s.logits.data();
@@ -502,12 +523,26 @@ int main(int argc, char** argv) {
     Weights w;
     mapWeights(w, cfg, weights.data());
 
+    g_qLayers.resize(cfg.n_layers);
+
     if (argc > 3) {
         g_int8 = true;
         g_qEmb = quantizeMatrix(w.token_embedding, cfg.dim, cfg.vocab_size);
-        std::cout << "\n(int8 final projection)\n";
-    }
 
+        int kv_dim = cfg.n_kv_heads * (cfg.dim / cfg.n_heads);
+        for (int l = 0; l < cfg.n_layers; l++) {
+            QLayer& ql = g_qLayers[l];
+            ql.wq = quantizeMatrix(w.wq + (long)l * cfg.dim * cfg.dim,        cfg.dim, cfg.dim);
+            ql.wk = quantizeMatrix(w.wk + (long)l * cfg.dim * kv_dim,         cfg.dim, kv_dim);
+            ql.wv = quantizeMatrix(w.wv + (long)l * cfg.dim * kv_dim,         cfg.dim, kv_dim);
+            ql.wo = quantizeMatrix(w.wo + (long)l * cfg.dim * cfg.dim,        cfg.dim, cfg.dim);
+            ql.w1 = quantizeMatrix(w.w1 + (long)l * cfg.dim * cfg.hidden_dim, cfg.dim, cfg.hidden_dim);
+            ql.w2 = quantizeMatrix(w.w2 + (long)l * cfg.hidden_dim * cfg.dim, cfg.hidden_dim, cfg.dim);
+            ql.w3 = quantizeMatrix(w.w3 + (long)l * cfg.dim * cfg.hidden_dim, cfg.dim, cfg.hidden_dim);
+        }
+        std::cout << "\n(int8 weights)\n";
+    }
+    
     RunState s;
     initRunState(s, cfg);
 
