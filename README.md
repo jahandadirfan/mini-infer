@@ -53,6 +53,7 @@ this order:
 | `./load 4 0 1 0.8 0.9` | the same, with top-p 0.9 (which is also the default) |
 | `./load 4 0 1 0.8 0.9 "The dragon was"` | the same, continuing your sentence |
 | `./load 4 0 1 test` | checks how often int8 agrees with float |
+| `./load 4 0 0 dump` | saves every output score, for comparing with PyTorch |
 
 The second number is the smallest `matmul` worth sharing between threads. 0
 means share everything.
@@ -426,6 +427,11 @@ cache has no history to get wrong, so neither had really been tested. The
 coherent story is what tested them.
 
 I got "Once". Then I got the whole story.
+
+Then I checked it properly. I gave the same 222 tokens to the original PyTorch
+model from llama2.c and compared all 7.1 million output scores with those from my
+float engine. The biggest difference was **0.000034**, which is just rounding,
+and both picked the same top word every single time.
 
 ---
 
