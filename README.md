@@ -8,9 +8,9 @@ It loads a 15M-parameter Llama-architecture model out of a raw binary file,
 points thirteen pointers at the right places in a 60 MB float array, and runs a
 full autoregressive generation loop until a story comes out.
 
-It started at 19 tokens per second. It now does about 876 while drawing the
-story on screen, or about 1,100 when nobody is watching, and it still tells
-exactly the same story.
+It started at 19 tokens per second. It now does about 1,900 with int8 weights,
+which is 103 times faster, and it still agrees with the original model on 98% of
+its word choices.
 
 ```
 Once upon a time, there was a little girl named Lily. She loved to play outside
@@ -41,8 +41,18 @@ You need an ARM chip, such as any Apple Silicon Mac, because `matmul` uses NEON
 instructions. Do not forget `-O2`. Leaving it out is very educational and very
 slow.
 
-It uses 4 threads by default. To try another number, put it at the end:
-`./load 6`.
+By default it uses 4 threads and float weights. The options go on the end, in
+this order:
+
+| command | what it does |
+|---|---|
+| `./load` | 4 threads, float weights |
+| `./load 6` | 6 threads |
+| `./load 4 0 1` | 4 threads, int8 weights (the fast one) |
+| `./load 4 0 1 1` | checks how often int8 agrees with float |
+
+The second number is the smallest `matmul` worth sharing between threads. 0
+means share everything.
 
 The `.bin` files are gitignored. 60 MB of float32 is model data, not source
 code, and committing it would be a crime against everyone who clones this.
@@ -74,6 +84,8 @@ metadata. There is a header and then there is vibes.
 | `matmulRows` | matrix-vector product for a range of rows, 16 floats at a time with NEON |
 | `ThreadPool` | starts the worker threads once and hands them rows to do |
 | `matmul` | sends a matmul to the pool, or runs it on one core if it is below a size cutoff |
+| `quantizeMatrix` | squeezes a table of floats into one byte each, with one scale per row |
+| `matmulQ` | the int8 version of `matmul` |
 | `softmax` | numerically stable softmax |
 | `rope` | rotary position embedding |
 | `attention` | per-head scores, softmax, weighted sum over the KV cache |
@@ -182,12 +194,12 @@ roughly flat. For this model it is
 `2 × n_layers × seq_len × kv_dim = 884,736` floats. The 2 is there because keys
 and values each need their own cache.
 
-## Making it 46 times faster
+## Making it 103 times faster
 
-The same model and the same 221 tokens, on a MacBook Pro with an M1 Pro (6 fast
-cores, 2 efficiency cores), with the story printing to the terminal. Each row is
-a single run except the last, which is the middle of five. Runs vary, so treat
-small differences with suspicion.
+Measured on a MacBook Pro with an M1 Pro (6 fast cores, 2 efficiency cores),
+with the story printing to the terminal. The rows marked * are the middle of five
+runs and the rest are single runs. Runs vary, so treat small differences with
+suspicion.
 
 | version | tokens/sec | vs. start |
 |---|---|---|
@@ -197,10 +209,13 @@ small differences with suspicion.
 | four NEON registers | 520.5 | 27.6× |
 | 6 new threads per token, last `matmul` only | 736 | 39× |
 | 6 threads in a pool, last `matmul` only | 819 | 43× |
-| 4 threads in a pool, every `matmul` | 876 | 46× |
+| 4 threads in a pool, every `matmul` * | 876 | 46× |
+| int8, last `matmul` only | 1,181 | 63× |
+| int8, every `matmul` * | 1,939 | 103× |
 
-The story came out word for word identical every time, which matters. A fast
-wrong answer is just a wrong answer with better posture.
+Every float version told the same story, word for word, which matters. A fast
+wrong answer is just a wrong answer with better posture. The int8 versions are
+allowed to differ, so they get their own exam below.
 
 **Step 1: ask the compiler to try.** By default, clang translates code almost
 literally, fetching every variable from memory and putting it back again after
@@ -238,6 +253,50 @@ The compiler does not do steps 3 and 4 fully by itself because floating-point
 addition gives slightly different answers in a different order, and it is not
 allowed to change my answers without permission. I gave myself permission, then
 checked the story.
+
+## int8: making the weights four times smaller
+
+Each weight is a float, which takes 4 bytes. An int8 takes 1. The catch is that
+an int8 can only hold whole numbers from -128 to 127, and the weights are small
+decimals.
+
+So I measure them with a ruler. For each row, find the largest weight, divide it
+by 127, and call that one mark. Then store every weight as its nearest mark.
+`0.0217` becomes `26`, and multiplying by the size of a mark turns it back into
+roughly `0.0217`. Each row gets its own ruler, so one enormous weight can only
+ruin its own neighbours.
+
+This helps twice. One ARM instruction multiplies and adds 16 pairs of int8s, up
+from 4 floats, and there are four times fewer bytes to fetch. On one thread, the
+biggest `matmul` got almost 6× faster rather than 4×, probably because the table
+shrank from 37 MB to 9 MB and most of it now fits in the chip's cache.
+
+Middle of five runs, in tokens/sec:
+
+| | story hidden | story on screen |
+|---|---|---|
+| float | 1,119 | 857 |
+| int8 | 2,250 | 1,939 |
+
+**Did I break the model?** Rounding every weight should worry you. Comparing the
+two stories does not help, because one different word changes everything after
+it. So int8 reads the float version's story and, at every word, says what it
+would have written next.
+
+It agreed on **217 of 221 words (98.2%)**. These are the four it changed:
+
+| float | int8 |
+|---|---|
+| red | dark |
+| had | saw |
+| knock | get |
+| ! | and |
+
+All perfectly reasonable. The first one is why the int8 story is about a dark
+cloud instead of a red ball: one word changed, and Lily's entire afternoon went
+with it.
+
+This is one story, so 98% is encouraging rather than conclusive.
 
 ## I was wrong about the bottleneck
 
@@ -339,8 +398,9 @@ I got "Once". Then I got the whole story.
 - **No prompt encoding.** Generation starts from the begin-sequence token.
   There is no BPE encoder yet, so you cannot tell it what to write about. You
   can only ask politely and accept what arrives.
-- **fp32 only.** No quantization yet, so every weight takes four bytes and
-  memory is starting to feel it.
+- **int8 does not save memory yet.** The program still loads the float weights
+  and makes the small copy from them, so for now it keeps both.
+- **One exam question.** The int8 check uses a single story.
 - **Impatient threads.** Idle workers spin instead of sleeping. That is fine for
   a short story and rude for a server.
 - **ARM only.** The NEON code does not compile on Intel or AMD chips.
@@ -359,7 +419,7 @@ I got "Once". Then I got the whole story.
 - [ ] BPE encoder, so it takes requests
 - [x] NEON SIMD in `matmul`
 - [x] Multithreading with a thread pool
-- [ ] int8 quantization
+- [x] int8 quantization
 - [ ] Continuous batching
 
 ## Credits
