@@ -488,6 +488,14 @@ void printToken(const Tokenizer& t, int token, int prevToken) {
     std::cout << std::flush;
 }
 
+int argmax(const float* v, int n) {
+    int best = 0;
+    for (int i = 1; i < n; i++) {
+        if (v[i] > v[best]) best = i;
+    }
+    return best;
+}
+
 int main(int argc, char** argv) {
     if (argc > 1) {
         g_threads = std::stoi(argv[1]);
@@ -542,7 +550,7 @@ int main(int argc, char** argv) {
         }
         std::cout << "\n(int8 weights)\n";
     }
-    
+
     RunState s;
     initRunState(s, cfg);
 
@@ -556,6 +564,36 @@ int main(int argc, char** argv) {
     int steps = 256;
 
     g_pool.start(g_threads);
+
+    if (argc > 4) {
+        // float writes the story
+        g_int8 = false;
+        std::vector<int> story = {1};
+        while ((int)story.size() < cfg.seq_len) {
+            int p = (int)story.size() - 1;
+            int next = argmax(forward(s, w, cfg, story[p], p), cfg.vocab_size);
+            if (next == 1 || next == 2) break;
+            story.push_back(next);
+        }
+
+        // int8 reads it and guesses each next word
+        g_int8 = true;
+        int total = (int)story.size() - 1;
+        int same  = 0;
+        for (int p = 0; p < total; p++) {
+            int guess = argmax(forward(s, w, cfg, story[p], p), cfg.vocab_size);
+            if (guess == story[p + 1]) {
+                same++;
+            } else {
+                std::cout << "word " << p + 1 << ": float '" << tok.vocab[story[p + 1]]
+                          << "'  int8 '" << tok.vocab[guess] << "'\n";
+            }
+        }
+
+        std::cout << "\nagreed on " << same << " of " << total
+                  << " (" << 100.0 * same / total << "%)\n";
+        return 0;
+    }
 
     std::cout << "\n--- generating ---\n";
 
