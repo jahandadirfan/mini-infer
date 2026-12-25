@@ -8,6 +8,7 @@
 #include <thread>
 #include <atomic>
 #include <functional>
+#include <random>
 
 using Clock = std::chrono::high_resolution_clock;
 
@@ -496,6 +497,25 @@ int argmax(const float* v, int n) {
     return best;
 }
 
+std::mt19937 g_rng(std::random_device{}());
+
+int sample(float* logits, int n, float temperature) {
+    if (temperature == 0.0f) return argmax(logits, n);
+
+    for (int i = 0; i < n; i++) {
+        logits[i] /= temperature;
+    }
+    softmax(logits, n);
+
+    float dice = std::uniform_real_distribution<float>(0.0f, 1.0f)(g_rng);
+    float total = 0.0f;
+    for (int i = 0; i < n; i++) {
+        total += logits[i];
+        if (dice < total) return i;
+    }
+    return n - 1;
+}
+
 int main(int argc, char** argv) {
     if (argc > 1) {
         g_threads = std::stoi(argv[1]);
@@ -533,7 +553,7 @@ int main(int argc, char** argv) {
 
     g_qLayers.resize(cfg.n_layers);
 
-    if (argc > 3) {
+    if (argc > 3 && std::stoi(argv[3]) == 1) {
         g_int8 = true;
         g_qEmb = quantizeMatrix(w.token_embedding, cfg.dim, cfg.vocab_size);
 
@@ -565,7 +585,11 @@ int main(int argc, char** argv) {
 
     g_pool.start(g_threads);
 
-    if (argc > 4) {
+    bool test = argc > 4 && std::string(argv[4]) == "test";
+    float temperature = 0.0f;
+    if (argc > 4 && !test) temperature = std::stof(argv[4]);
+
+    if (test) {
         // float writes the story
         g_int8 = false;
         std::vector<int> story = {1};
@@ -603,12 +627,7 @@ int main(int argc, char** argv) {
     while (pos < steps) {
         float* logits = forward(s, w, cfg, token, pos);
 
-        int next = 0;
-        for (int i = 1; i < cfg.vocab_size; i++) {
-            if (logits[i] > logits[next]) {
-                next = i;
-            }
-        }
+        int next = sample(logits, cfg.vocab_size, temperature);
 
         if (next == 1 || next == 2) {
             break;
