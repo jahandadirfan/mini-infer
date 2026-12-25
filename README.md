@@ -51,6 +51,7 @@ this order:
 | `./load 4 0 1` | 4 threads, int8 weights (the fast one) |
 | `./load 4 0 1 0.8` | the same, with temperature 0.8, so every run is a new story |
 | `./load 4 0 1 0.8 0.9` | the same, with top-p 0.9 (which is also the default) |
+| `./load 4 0 1 0.8 0.9 "The dragon was"` | the same, continuing your sentence |
 | `./load 4 0 1 test` | checks how often int8 agrees with float |
 
 The second number is the smallest `matmul` worth sharing between threads. 0
@@ -93,6 +94,7 @@ metadata. There is a header and then there is vibes.
 | `attention` | per-head scores, softmax, weighted sum over the KV cache |
 | `forward` | one token through all 6 layers |
 | `sample` | picks the next token, using temperature and top-p |
+| `encode` | turns your prompt into token ids (BPE) |
 | `printToken` | turns a token id back into characters |
 | `main` | the generation loop |
 
@@ -377,6 +379,24 @@ It also taught me about sorting. Top-p has to sort the words, and sorting all
 32,000 dropped the engine from about 2,000 tokens/sec to 378. Skipping the words
 too unlikely to ever make the cut brought it straight back.
 
+## Taking requests
+
+Before the model can continue your sentence, the sentence has to become token
+ids. The method is called BPE, and it works like letter tiles: chop the text into
+single characters, then keep gluing neighbours together, best score first, until
+nothing else fits. "Once" ends up as one piece. "dragon" becomes "drag" and "on",
+because the vocabulary has no single entry for dragons, which feels like an
+oversight.
+
+The model then reads your prompt one token at a time. I throw away its guesses
+and keep only the notes it leaves in the KV cache. That part is called
+**prefill**. Writing new words afterwards is called **decode**.
+
+I asked for "The dragon was" and got a dragon looking for a place to live. I
+asked for "Lily found a robot and" and got this advice from Lily's mother:
+
+> It can break if you break it.
+
 ## Debugging things that refuse to crash
 
 Almost none of the interesting bugs here crash. A wrong weight offset, a
@@ -411,9 +431,10 @@ I got "Once". Then I got the whole story.
 
 ## Current limitations
 
-- **No prompt encoding.** Generation starts from the begin-sequence token.
-  There is no BPE encoder yet, so you cannot tell it what to write about. You
-  can only ask politely and accept what arrives.
+- **Slow reader.** It reads prompts one token at a time, while serious engines
+  read many at once.
+- **Short attention span.** The prompt and the story together must fit in 256
+  tokens.
 - **int8 does not save memory yet.** The program still loads the float weights
   and makes the small copy from them, so for now it keeps both.
 - **One exam question.** The int8 check uses a single story.
@@ -432,7 +453,7 @@ I got "Once". Then I got the whole story.
 - [x] Greedy generation loop
 - [x] Throughput measurement (tokens/sec) and profiling
 - [x] Temperature and top-p sampling
-- [ ] BPE encoder, so it takes requests
+- [x] BPE encoder, so it takes requests
 - [x] NEON SIMD in `matmul`
 - [x] Multithreading with a thread pool
 - [x] int8 quantization

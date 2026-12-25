@@ -10,6 +10,7 @@
 #include <functional>
 #include <random>
 #include <algorithm>
+#include <unordered_map>
 
 using Clock = std::chrono::high_resolution_clock;
 
@@ -490,6 +491,52 @@ void printToken(const Tokenizer& t, int token, int prevToken) {
     std::cout << std::flush;
 }
 
+std::vector<int> encode(const Tokenizer& t, const std::string& text) {
+    // look up an id from its text
+    std::unordered_map<std::string, int> ids;
+    for (size_t i = 0; i < t.vocab.size(); i++) {
+        ids[t.vocab[i]] = (int)i;
+    }
+
+    // 1. split into single characters
+    std::vector<int> toks = {1};
+    std::string s = " " + text;
+    size_t i = 0;
+    while (i < s.size()) {
+        size_t len = 1;
+        while (i + len < s.size() && (s[i + len] & 0xC0) == 0x80) len++;
+        std::string ch = s.substr(i, len);
+
+        if (ids.count(ch)) {
+            toks.push_back(ids[ch]);
+        } else {
+            for (unsigned char b : ch) toks.push_back(b + 3);
+        }
+        i += len;
+    }
+
+    // 2. keep gluing the best pair of neighbours
+    while (true) {
+        float bestScore = -1e10f;
+        int bestId = -1;
+        size_t bestAt = 0;
+
+        for (size_t k = 1; k + 1 < toks.size(); k++) {
+            auto it = ids.find(t.vocab[toks[k]] + t.vocab[toks[k + 1]]);
+            if (it != ids.end() && t.scores[it->second] > bestScore) {
+                bestScore = t.scores[it->second];
+                bestId = it->second;
+                bestAt = k;
+            }
+        }
+        if (bestId == -1) break;
+
+        toks[bestAt] = bestId;
+        toks.erase(toks.begin() + bestAt + 1);
+    }
+    return toks;
+}
+
 int argmax(const float* v, int n) {
     int best = 0;
     for (int i = 1; i < n; i++) {
@@ -610,6 +657,13 @@ int main(int argc, char** argv) {
     float topp = 0.9f;
     if (argc > 5) topp = std::stof(argv[5]);
 
+    std::vector<int> prompt = {1};
+    if (argc > 6) prompt = encode(tok, argv[6]);
+    if ((int)prompt.size() >= cfg.seq_len) {
+        std::cout << "prompt is too long\n";
+        return 1;
+    }
+
     if (test) {
         // float writes the story
         g_int8 = false;
@@ -648,7 +702,12 @@ int main(int argc, char** argv) {
     while (pos < steps) {
         float* logits = forward(s, w, cfg, token, pos);
 
-        int next = sample(logits, cfg.vocab_size, temperature, topp);
+        int next;
+        if (pos + 1 < (int)prompt.size()) {
+            next = prompt[pos + 1];
+        } else {
+            next = sample(logits, cfg.vocab_size, temperature, topp);
+        }
 
         if (next == 1 || next == 2) {
             break;
