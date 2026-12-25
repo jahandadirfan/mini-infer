@@ -7,6 +7,7 @@
 #include <arm_neon.h>
 #include <thread>
 #include <atomic>
+#include <functional>
 
 using Clock = std::chrono::high_resolution_clock;
 
@@ -179,10 +180,7 @@ struct ThreadPool {
     std::atomic<bool> quit{false};   // true when the program is ending
 
     // the current job
-    float* xout = nullptr;
-    const float* x = nullptr;
-    const float* w = nullptr;
-    int n = 0;
+    std::function<void(int, int)> job;
     int d = 0;
     int nThreads = 1;
 
@@ -190,7 +188,7 @@ struct ThreadPool {
         int chunk = d / nThreads;
         int start = t * chunk;
         int stop  = (t == nThreads - 1) ? d : start + chunk;
-        matmulRows(xout, x, w, n, start, stop);
+        job(start, stop);
     }
 
     void workerLoop(int t) {
@@ -212,8 +210,9 @@ struct ThreadPool {
         }
     }
 
-    void run(float* xout_, const float* x_, const float* w_, int n_, int d_) {
-        xout = xout_;  x = x_;  w = w_;  n = n_;  d = d_;
+    void run(int d_, std::function<void(int, int)> job_) {
+        d = d_;
+        job = job_;
         busy = nThreads - 1;
         round++;
         doShare(0);
@@ -234,9 +233,77 @@ void matmul(float* xout, const float* x, const float* w, int n, int d) {
     if ((long)n * d < g_minWork) {
         matmulRows(xout, x, w, n, 0, d);
     } else {
-        g_pool.run(xout, x, w, n, d);
+        g_pool.run(d, [&](int start, int stop) {
+            matmulRows(xout, x, w, n, start, stop);
+        });
     }
 }
+
+float quantizeRow(const float* in, int8_t* out, int n) {
+    float biggest = 0.0f;
+    for (int i = 0; i < n; i++) {
+        if (fabsf(in[i]) > biggest) biggest = fabsf(in[i]);
+    }
+    if (biggest == 0.0f) biggest = 1.0f;
+
+    float scale = biggest / 127.0f;
+    for (int i = 0; i < n; i++) {
+        out[i] = static_cast<int8_t>(roundf(in[i] / scale));
+    }
+    return scale;
+}
+
+struct QMatrix {
+    std::vector<int8_t> q;
+    std::vector<float> scale;
+    int n = 0;
+    int d = 0;
+};
+
+QMatrix quantizeMatrix(const float* w, int n, int d) {
+    QMatrix m;
+    m.n = n;
+    m.d = d;
+    m.q.resize((long)n * d);
+    m.scale.resize(d);
+    for (int i = 0; i < d; i++) {
+        m.scale[i] = quantizeRow(w + (long)i * n, m.q.data() + (long)i * n, n);
+    }
+    return m;
+}
+
+void matmulRowsQ(float* xout, const int8_t* qx, float sx, const QMatrix& m, int rowStart, int rowEnd) {
+    for (int i = rowStart; i < rowEnd; i++) {
+        const int8_t* row = m.q.data() + (long)i * m.n;
+
+        int32x4_t a0 = vdupq_n_s32(0);
+        int32x4_t a1 = vdupq_n_s32(0);
+
+        int j = 0;
+        for (; j + 31 < m.n; j += 32) {
+            a0 = vdotq_s32(a0, vld1q_s8(row + j),      vld1q_s8(qx + j));
+            a1 = vdotq_s32(a1, vld1q_s8(row + j + 16), vld1q_s8(qx + j + 16));
+        }
+        int32_t sum = vaddvq_s32(vaddq_s32(a0, a1));
+
+        for (; j < m.n; j++) {
+            sum += row[j] * qx[j];
+        }
+        xout[i] = sum * m.scale[i] * sx;
+    }
+}
+
+void matmulQ(float* xout, const float* x, const QMatrix& m) {
+    std::vector<int8_t> qx(m.n);
+    float sx = quantizeRow(x, qx.data(), m.n);
+
+    g_pool.run(m.d, [&](int start, int stop) {
+        matmulRowsQ(xout, qx.data(), sx, m, start, stop);
+    });
+}
+
+bool g_int8 = false;
+QMatrix g_qEmb;
 
 void softmax(float* x, int n) {
     float maxVal = x[0];
@@ -372,7 +439,11 @@ float* forward(RunState& s, const Weights& w, const Config& cfg, int token, int 
 
     auto tF = Clock::now();
     
-    g_pool.run(s.logits.data(), s.x.data(), w.token_embedding, cfg.dim, cfg.vocab_size);
+    if (g_int8) {
+        matmulQ(s.logits.data(), s.x.data(), g_qEmb);
+    } else {
+        matmul(s.logits.data(), s.x.data(), w.token_embedding, cfg.dim, cfg.vocab_size);
+    }
 
     t_final += secondsSince(tF);
 
@@ -430,6 +501,12 @@ int main(int argc, char** argv) {
 
     Weights w;
     mapWeights(w, cfg, weights.data());
+
+    if (argc > 3) {
+        g_int8 = true;
+        g_qEmb = quantizeMatrix(w.token_embedding, cfg.dim, cfg.vocab_size);
+        std::cout << "\n(int8 final projection)\n";
+    }
 
     RunState s;
     initRunState(s, cfg);
