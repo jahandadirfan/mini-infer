@@ -652,7 +652,8 @@ int main(int argc, char** argv) {
 
     bool test = argc > 4 && std::string(argv[4]) == "test";
     float temperature = 0.0f;
-    if (argc > 4 && !test) temperature = std::stof(argv[4]);
+    bool dump = argc > 4 && std::string(argv[4]) == "dump";
+    if (argc > 4 && !test && !dump) temperature = std::stof(argv[4]);
 
     float topp = 0.9f;
     if (argc > 5) topp = std::stof(argv[5]);
@@ -662,6 +663,23 @@ int main(int argc, char** argv) {
     if ((int)prompt.size() >= cfg.seq_len) {
         std::cout << "prompt is too long\n";
         return 1;
+    }
+
+    if (dump) {
+        std::ofstream tokenFile("tokens.bin", std::ios::binary);
+        std::ofstream logitFile("logits.bin", std::ios::binary);
+
+        int id = 1;
+        for (int p = 0; p < cfg.seq_len; p++) {
+            float* logits = forward(s, w, cfg, id, p);
+            tokenFile.write(reinterpret_cast<char*>(&id), sizeof(int));
+            logitFile.write(reinterpret_cast<char*>(logits), cfg.vocab_size * sizeof(float));
+
+            id = argmax(logits, cfg.vocab_size);
+            if (id == 1 || id == 2) break;
+        }
+        std::cout << "saved tokens.bin and logits.bin\n";
+        return 0;
     }
 
     if (test) {
