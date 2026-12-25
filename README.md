@@ -49,7 +49,9 @@ this order:
 | `./load` | 4 threads, float weights |
 | `./load 6` | 6 threads |
 | `./load 4 0 1` | 4 threads, int8 weights (the fast one) |
-| `./load 4 0 1 1` | checks how often int8 agrees with float |
+| `./load 4 0 1 0.8` | the same, with temperature 0.8, so every run is a new story |
+| `./load 4 0 1 0.8 0.9` | the same, with top-p 0.9 (which is also the default) |
+| `./load 4 0 1 test` | checks how often int8 agrees with float |
 
 The second number is the smallest `matmul` worth sharing between threads. 0
 means share everything.
@@ -90,6 +92,7 @@ metadata. There is a header and then there is vibes.
 | `rope` | rotary position embedding |
 | `attention` | per-head scores, softmax, weighted sum over the KV cache |
 | `forward` | one token through all 6 layers |
+| `sample` | picks the next token, using temperature and top-p |
 | `printToken` | turns a token id back into characters |
 | `main` | the generation loop |
 
@@ -358,6 +361,22 @@ divided by infinity gives NaN, and NaN propagates through everything downstream
 with great enthusiasm. The subtraction is mathematically a no-op and
 practically load-bearing.
 
+## Rolling the dice
+
+Always picking the likeliest word gives the same story every time. Sampling
+rolls a weighted dice instead, and **temperature** decides how brave it is. At 0
+it always takes the favourite. At 0.8 I got a hunter who falls over, loses a deer
+and finds fruit. At 1.5 I got "Partyopfows!" and a little Python.
+
+The trouble is that the vocabulary has 32,000 pieces and most are nonsense at any
+given moment. Each has a tiny chance, but thousands of tiny chances add up.
+**Top-p** fixes this by keeping only the likeliest words that together cover 90%
+of the chance, and throwing the rest away before rolling.
+
+It also taught me about sorting. Top-p has to sort the words, and sorting all
+32,000 dropped the engine from about 2,000 tokens/sec to 378. Skipping the words
+too unlikely to ever make the cut brought it straight back.
+
 ## Debugging things that refuse to crash
 
 Almost none of the interesting bugs here crash. A wrong weight offset, a
@@ -392,9 +411,6 @@ I got "Once". Then I got the whole story.
 
 ## Current limitations
 
-- **Greedy sampling only.** It always takes the single highest-scoring token,
-  which makes it deterministic, reliable, and prone to repeating itself.
-  Deterministic, reliable, and prone to repeating itself.
 - **No prompt encoding.** Generation starts from the begin-sequence token.
   There is no BPE encoder yet, so you cannot tell it what to write about. You
   can only ask politely and accept what arrives.
@@ -415,7 +431,7 @@ I got "Once". Then I got the whole story.
 - [x] SwiGLU feed-forward network
 - [x] Greedy generation loop
 - [x] Throughput measurement (tokens/sec) and profiling
-- [ ] Temperature and top-p sampling
+- [x] Temperature and top-p sampling
 - [ ] BPE encoder, so it takes requests
 - [x] NEON SIMD in `matmul`
 - [x] Multithreading with a thread pool

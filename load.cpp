@@ -9,6 +9,7 @@
 #include <atomic>
 #include <functional>
 #include <random>
+#include <algorithm>
 
 using Clock = std::chrono::high_resolution_clock;
 
@@ -499,7 +500,7 @@ int argmax(const float* v, int n) {
 
 std::mt19937 g_rng(std::random_device{}());
 
-int sample(float* logits, int n, float temperature) {
+int sample(float* logits, int n, float temperature, float topp) {
     if (temperature == 0.0f) return argmax(logits, n);
 
     for (int i = 0; i < n; i++) {
@@ -507,13 +508,30 @@ int sample(float* logits, int n, float temperature) {
     }
     softmax(logits, n);
 
-    float dice = std::uniform_real_distribution<float>(0.0f, 1.0f)(g_rng);
-    float total = 0.0f;
+    // keep the words that could matter, best first
+    std::vector<std::pair<float, int>> words;
+    float tiny = (1.0f - topp) / (n - 1);
     for (int i = 0; i < n; i++) {
-        total += logits[i];
-        if (dice < total) return i;
+        if (logits[i] >= tiny) words.push_back({logits[i], i});
     }
-    return n - 1;
+    std::sort(words.begin(), words.end(), std::greater<>());
+
+    // take words until they add up to topp
+    float kept = 0.0f;
+    size_t count = 0;
+    do {
+        kept += words[count].first;
+        count++;
+    } while (count < words.size() && kept < topp);
+
+    // roll the dice among those only
+    float dice = std::uniform_real_distribution<float>(0.0f, kept)(g_rng);
+    float total = 0.0f;
+    for (size_t i = 0; i < count; i++) {
+        total += words[i].first;
+        if (dice < total) return words[i].second;
+    }
+    return words[count - 1].second;
 }
 
 int main(int argc, char** argv) {
@@ -589,6 +607,9 @@ int main(int argc, char** argv) {
     float temperature = 0.0f;
     if (argc > 4 && !test) temperature = std::stof(argv[4]);
 
+    float topp = 0.9f;
+    if (argc > 5) topp = std::stof(argv[5]);
+
     if (test) {
         // float writes the story
         g_int8 = false;
@@ -627,7 +648,7 @@ int main(int argc, char** argv) {
     while (pos < steps) {
         float* logits = forward(s, w, cfg, token, pos);
 
-        int next = sample(logits, cfg.vocab_size, temperature);
+        int next = sample(logits, cfg.vocab_size, temperature, topp);
 
         if (next == 1 || next == 2) {
             break;
